@@ -1,5 +1,6 @@
 import os
 import shutil
+import time
 from typing import List, Dict, Any, Union
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, UploadFile
@@ -9,8 +10,10 @@ from router import route_query
 from csv_handler import answer_from_csv
 from rag_handler import answer_from_rag
 from sql_handler import answer_from_sql
-from utils import detect_plotting_intent
+from utils import detect_plotting_intent, generate_forecast_plot, extract_forecast_period, extract_chart_type
 from fastapi.staticfiles import StaticFiles
+import pandas as pd
+import io
 
 load_dotenv()
 
@@ -28,6 +31,11 @@ app.add_middleware(
     allow_methods=["*"],  # Allows all methods
     allow_headers=["*"],  # Allows all headers
 )
+
+# Pydantic model for partial plot data
+class PartialPlotData(BaseModel):
+    csv_data: str
+    file_name: str
 
 # --- Pydantic Models ---
 class Query(BaseModel):
@@ -75,21 +83,45 @@ async def upload_file(file: UploadFile = File(...)):
         shutil.copyfileobj(file.file, buffer)
     return {"filename": file.filename, "path": file_path}
 
+@app.post("/api/plot-partial", response_model=AskResponse, tags=["AI"], summary="Generate plot from partial CSV data")
+def plot_partial(data: PartialPlotData):
+    """Generates a plot from partially extracted CSV data."""
+    print(f"--- Received request to plot partial data for: {data.file_name} ---")
+    try:
+        df = pd.read_csv(io.StringIO(data.csv_data))
+        forecast_result = generate_forecast_plot(df, data.file_name)
+        if "error" in forecast_result:
+            return {"error": forecast_result["error"]}
+        return {"source": "RAG (Partial)", "answer": forecast_result["answer"], "image_path": forecast_result["image_path"]}
+    except Exception as e:
+        return {"error": f"Error generating plot from partial data: {e}"}
+
 @app.post("/api/ask", response_model=AskResponse, tags=["AI"], summary="Ask a question")
 def ask(query: Query):
     """Routes a natural language query to the appropriate data source and returns an answer."""
+    start_time = time.time()
     print(f"--- Received query: {query.query} ---")
     print(f"--- Selected files: {query.selected_files} ---")
     
     plotting_intent = detect_plotting_intent(query.query)
-    source = route_query(query.query)
     
-    print(f"--- Routed to: {source} ---")
+    # Get the raw routing result
+    raw_source = route_query(query.query, query.selected_files)
+    
+    # Sanitize the source to handle verbose or slightly incorrect model outputs
+    source = raw_source.split()[0].strip().upper()
+    # Remove any non-alphabetic characters
+    source = ''.join(filter(str.isalpha, source))
+
+    periods = extract_forecast_period(query.query) if plotting_intent else 365
+    chart_type = extract_chart_type(query.query) if plotting_intent else 'line'
+    
+    print(f"--- Routed to: {source} (Raw: '{raw_source}') ---")
     print(f"--- Plotting intent detected: {plotting_intent} ---")
 
     result = {}
     if source == "CSV":
-        result = answer_from_csv(query.query, query.selected_files, plotting_intent)
+        result = answer_from_csv(query.query, query.selected_files, plotting_intent, periods, chart_type)
     elif source == "RAG":
         result = answer_from_rag(query.query, query.selected_files, plotting_intent)
     elif source == "SQL":
@@ -104,5 +136,9 @@ def ask(query: Query):
     else:
         response["answer"] = result.get("answer")
         response["image_path"] = result.get("image_path")
+        
+    end_time = time.time()
+    duration = end_time - start_time
+    print(f"--- Query processed in: {duration:.2f} seconds ---")
         
     return response

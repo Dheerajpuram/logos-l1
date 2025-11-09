@@ -5,14 +5,16 @@ import io
 from PyPDF2 import PdfReader
 import docx
 import openpyxl
-from langchain_google_genai import GoogleGenerativeAIEmbeddings, ChatGoogleGenerativeAI
+from langchain_community.embeddings import OllamaEmbeddings
+from langchain_community.chat_models import ChatOllama
 from langchain_community.vectorstores import FAISS
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from utils import generate_forecast_plot
 
-def _extract_csv_from_text(text: str) -> str:
+def _extract_csv_from_text(text: str) -> dict:
     """Uses an LLM to find and format time-series data from raw text."""
-    llm = ChatGoogleGenerativeAI(model="gemini-2.5-pro", google_api_key=os.getenv("GEMINI_API_KEY"))
+    llm = ChatOllama(model="phi3:mini")
+    print("--- [LLM Call]: Accessing local model 'phi3:mini' ---")
     prompt = f"""
     You are an expert data extraction and cleaning assistant. Your primary task is to find and format any time-series data within the provided text into a strict CSV format with two columns: 'ds' for dates and 'y' for a numeric value.
 
@@ -23,7 +25,7 @@ def _extract_csv_from_text(text: str) -> str:
     4.  **No Time Data**: Do not include time components in the 'ds' column.
     5.  **Handling Missing Data**: If a date has multiple values, choose the most representative one (e.g., closing price, total sales). If no clear numeric value can be associated with a date, skip that entry.
     6.  **Prioritize Clear Time-Series**: Only extract data that clearly represents a series of values over distinct points in time.
-    7.  **Return Empty if No Data**: If you cannot find any suitable time-series data, return an empty string. Do not guess or invent data.
+    7.  **Return Empty if No Data**: If you cannot find any suitable time-series data, return an empty string.
 
     **Example (if text contains "In 2022, revenue was 100M. In 2023, it was 120M."):**
     ds,y
@@ -47,7 +49,8 @@ def _extract_csv_from_text(text: str) -> str:
     try:
         response = llm.invoke(prompt)
         csv_data = response.content.strip()
-        # The prompt explicitly asks not to include ```csv, but add a safeguard just in case
+        
+        # Remove markdown fences if present
         if csv_data.startswith("```csv"):
             csv_data = csv_data[len("```csv"):].strip()
         if csv_data.endswith("```"):
@@ -56,12 +59,12 @@ def _extract_csv_from_text(text: str) -> str:
         # Basic validation: check for header and at least one data row
         if not csv_data or "\n" not in csv_data or not csv_data.startswith("ds,y"):
             print(f"--- LLM did not return valid CSV data: {csv_data[:100]}...")
-            return ""
+            return {"csv_data": csv_data, "status": "incomplete", "message": "Could not extract complete time-series data in the required format from the document. The plot might be incomplete or inaccurate."}
             
-        return csv_data
+        return {"csv_data": csv_data, "status": "complete", "message": "Time-series data extracted successfully."}
     except Exception as e:
         print(f"--- Error during LLM data extraction: {e} ---")
-        return ""
+        return {"csv_data": "", "status": "failed", "message": f"Error during data extraction: {e}"}
 
 def answer_from_rag(query: str, selected_files: list[str] = [], plotting_intent: bool = False) -> dict:
     """Answers a question from documents, with an option to generate a forecast plot."""
@@ -100,10 +103,15 @@ def answer_from_rag(query: str, selected_files: list[str] = [], plotting_intent:
     # --- Forecasting Logic ---
     if plotting_intent:
         print("--- Plotting intent detected. Attempting to generate forecast... ---")
-        csv_data = _extract_csv_from_text(raw_text)
+        extraction_result = _extract_csv_from_text(raw_text)
+        csv_data = extraction_result["csv_data"]
+        status = extraction_result["status"]
+        message = extraction_result["message"]
+
         if not csv_data:
-            return {"error": "Could not find or parse time-series data from the document(s) for forecasting."}
+            return {"error": "Could not find or parse any time-series data from the document(s) for forecasting."}
         
+        # Proceed with plotting even if data is incomplete, but pass status/message
         df = pd.read_csv(io.StringIO(csv_data))
         forecast_result = generate_forecast_plot(df, selected_files[0])
         
@@ -111,18 +119,26 @@ def answer_from_rag(query: str, selected_files: list[str] = [], plotting_intent:
             return forecast_result # Pass the error up
 
         # Now, get a business analysis of the forecast
-        llm = ChatGoogleGenerativeAI(model="gemini-2.5-pro", google_api_key=os.getenv("GEMINI_API_KEY"))
+        llm = ChatOllama(model="phi3:mini")
+        print("--- [LLM Call]: Accessing local model 'phi3:mini' ---")
         analysis_prompt = f"""
         You are an expert business analyst. The following forecast has been generated from a document.
         Analyze the forecast summary and the original user query to provide a concise business analysis and interpretation.
 
         Original Query: "{query}"
         Forecast Summary: "{forecast_result['answer']}"
+        {f"Data Extraction Status: {message}" if status != "complete" else ""}
 
         Your concise analysis:
         """
         analysis_response = llm.invoke(analysis_prompt)
         forecast_result['answer'] = analysis_response.content.strip()
+        
+        # Add status and message to the response if not complete
+        if status != "complete":
+            forecast_result["plotting_warning"] = message
+            forecast_result["partial_plot_data"] = csv_data
+
         return forecast_result
 
     # --- Standard RAG Logic ---
@@ -131,14 +147,16 @@ def answer_from_rag(query: str, selected_files: list[str] = [], plotting_intent:
         texts = text_splitter.split_text(raw_text)
         
         try:
-            embeddings = GoogleGenerativeAIEmbeddings(model="models/embedding-001", google_api_key=os.getenv("GEMINI_API_KEY"))
+            embeddings = OllamaEmbeddings(model="nomic-embed-text")
+            print("--- Using local embeddings: nomic-embed-text ---")
             vectorstore = FAISS.from_texts(texts, embeddings)
             retriever = vectorstore.as_retriever()
             docs = retriever.get_relevant_documents(query)
         except Exception as e:
             return {"error": f"Error creating vector store or retrieving documents: {e}"}
 
-        llm = ChatGoogleGenerativeAI(model="gemini-2.5-pro", google_api_key=os.getenv("GEMINI_API_KEY"))
+        llm = ChatOllama(model="phi3:mini")
+        print("--- [LLM Call]: Accessing local model 'phi3:mini' ---")
         context = ' '.join([doc.page_content for doc in docs])
         prompt = f"""
         You are an expert business analyst. Your task is to analyze the provided context from documents and answer the user's query. When appropriate, provide insights, suggestions, and forecasts based on the data. If the documents do not contain enough information to make a forecast or suggestion, explain what information is missing.

@@ -13,9 +13,8 @@ httpx
 python-multipart
 langchain==0.1.17
 langchain-core==0.1.52
-langchain-community==0.0.36
+langchain-community
 langchain-experimental==0.0.58
-langchain-google-genai==0.0.11
 langchain-text-splitters==0.0.1
 psycopg2-binary
 python-docx

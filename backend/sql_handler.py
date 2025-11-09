@@ -3,7 +3,7 @@ import os
 from sqlalchemy import create_engine
 from langchain_community.utilities import SQLDatabase
 from security import mask_pii
-from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_community.chat_models import ChatOllama
 from langchain_community.agent_toolkits import create_sql_agent
 
 def answer_from_sql(query: str) -> list:
@@ -25,7 +25,8 @@ def answer_from_sql(query: str) -> list:
     except Exception as e:
         return [{"error": f"Error connecting to the database: {e}"}]
 
-    llm = ChatGoogleGenerativeAI(model="gemini-2.5-pro", google_api_key=os.getenv("GEMINI_API_KEY"))
+    llm = ChatOllama(model="phi3:mini")
+    print("--- [LLM Call]: Accessing local model 'phi3:mini' ---")
 
     try:
         agent_executor = create_sql_agent(
